@@ -1,11 +1,13 @@
 """ Tests for bulk grade views """
 from unittest.mock import Mock, patch
 
+import ddt
 import lms.djangoapps.grades.api as grades_api
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
+from opaque_keys.edx.keys import CourseKey
 from student.models import CourseAccessRole, CourseEnrollment, Profile, ProgramCourseEnrollment
 
 from bulk_grades.api import GradeCSVProcessor
@@ -18,8 +20,9 @@ class ViewTestsMixin:
     def setUpTestData(cls):
         super().setUpTestData()
         cls.password = 'password'
-        cls.staff = User.objects.create(username='staff@example.com', password=cls.password)
         cls.course_id = 'course-v1:testX+sg101+2019'
+        cls.staff = User.objects.create_user(username='staff@example.com', password=cls.password)
+        CourseAccessRole.objects.create(user=cls.staff, course_id=CourseKey.from_string(cls.course_id), role='staff')
         cls.subsections = list(grades_api.graded_subsections_for_course_id(cls.course_id))
         cls.subsection_short_ids = [subsection.location.block_id[:8] for subsection in cls.subsections]
         cls.learners = cls._make_enrollments()
@@ -77,16 +80,22 @@ class GradeImportExportViewTests(ViewTestsMixin, TestCase):
         for row in data:
             self.assertNotIn(self.audit_learner.username, str(row))
 
+    @patch('lms.djangoapps.grades.api.CourseGradeFactory.read', return_value=Mock(percent=0.50))
     @patch.object(GradeCSVProcessor, 'load')
-    @patch.object(GradeCSVProcessor, 'filtered_column_headers')
-    def test_get_history_filters_columns(self, csv_load, filter_columns):
+    def test_get_history_filters_columns(self, csv_load, mock_grade_factory):
+        # A stored import that changed no subsection
+        csv_load.return_value = GradeCSVProcessor(course_id=self.course_id)
+
         # When I request the bulk grade history (error_id set in query)
         self.client.login(username=self.staff.username, password=self.password)
         response = self.client.get(f'{reverse("bulk_grades", args=[self.course_id])}?error_id=1')
 
-        # Assert that column filtering is called for the history report...
+        # The export leaves out the unmodified subsection columns
         self.assertEqual(response.status_code, 200)
-        filter_columns.assert_called()
+        header = next(iter(response.streaming_content)).decode('utf8')
+        self.assertIn('user_id', header)
+        for short_id in self.subsection_short_ids:
+            self.assertNotIn(short_id, header)
 
     def test_post(self):
         csv_content = 'user_id,username,course_id,track,cohort'
@@ -121,6 +130,34 @@ class GradeImportExportViewTests(ViewTestsMixin, TestCase):
                 'result_id': None
             }
         )
+
+    @patch('lms.djangoapps.grades.api.override_subsection_grade')
+    @patch.object(GradeCSVProcessor, 'load')
+    def test_post_ignores_error_id(self, csv_load, mock_override):
+        # A second staff user on the course imports with a stored operation's error_id in the URL
+        other_staff = User.objects.create_user(username='other-staff', password=self.password)
+        CourseAccessRole.objects.create(
+            user=other_staff, course_id=CourseKey.from_string(self.course_id), role='staff',
+        )
+        csv_content = (
+            'user_id,username,course_id,track,cohort,new_override-' + self.subsection_short_ids[0] + '\n'
+            + ','.join([str(self.audit_learner.id), self.audit_learner.username, self.course_id, '', '', '1'])
+            + '\n'
+        )
+        csv_file = SimpleUploadedFile('test_file.csv', csv_content.encode('utf8'), content_type='text/csv')
+
+        self.client.login(username=other_staff.username, password=self.password)
+        response = self.client.post(
+            f'{reverse("bulk_grades", args=[self.course_id])}?error_id=1',
+            {'csv': csv_file},
+        )
+
+        # The import runs on a fresh processor and is recorded as the requester's
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['saved'], 1)
+        csv_load.assert_not_called()
+        mock_override.assert_called_once()
+        self.assertEqual(mock_override.call_args.kwargs['overrider'], other_staff)
 
     def test_post_error(self):
         # Given bad CSV content
@@ -159,6 +196,7 @@ class GradeOperationHistoryViewTests(ViewTestsMixin, TestCase):
     def test_get(self, mock_get_history):
         mocked_value = 'This is the history of overrrides'
         mock_get_history.return_value = mocked_value
+        self.client.login(username=self.staff.username, password=self.password)
         response = self.client.get(reverse('bulk_grades.history', args=[self.course_id]))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), mocked_value)
@@ -192,3 +230,95 @@ class InterventionsExportViewTests(ViewTestsMixin, TestCase):
         self.assertEqual(response.status_code, 200)
         data = [row for row in response.streaming_content]
         self.assertEqual(len(data), 3)
+
+
+@ddt.ddt
+class GradebookAccessTests(ViewTestsMixin, TestCase):
+    """
+    Only users with gradebook access to the course reach the bulk grades views.
+    """
+
+    ENDPOINTS = (
+        ('get', 'bulk_grades'),
+        ('post', 'bulk_grades'),
+        ('get', 'bulk_grades.history'),
+        ('get', 'interventions'),
+    )
+
+    def _request(self, method, url_name, course_id=None):
+        url = reverse(url_name, args=[course_id or self.course_id])
+        if method == 'post':
+            csv_content = (
+                'user_id,username,course_id,track,cohort,new_override-' + self.subsection_short_ids[0] + '\n'
+                + ','.join([str(self.audit_learner.id), self.audit_learner.username, self.course_id, '', '', '99'])
+                + '\n'
+            )
+            csv_file = SimpleUploadedFile('grades.csv', csv_content.encode('utf8'), content_type='text/csv')
+            return self.client.post(url, {'csv': csv_file})
+        return self.client.get(url)
+
+    def _make_user(self, username, role=None, course_id=None, **kwargs):
+        user = User.objects.create_user(username=username, password=self.password, **kwargs)
+        if role:
+            CourseAccessRole.objects.create(
+                user=user, course_id=CourseKey.from_string(course_id or self.course_id), role=role,
+            )
+        return user
+
+    @ddt.data(*ENDPOINTS)
+    @ddt.unpack
+    @patch('lms.djangoapps.grades.api.override_subsection_grade')
+    def test_anonymous(self, method, url_name, mock_override):
+        response = self._request(method, url_name)
+        self.assertEqual(response.status_code, 403)
+        mock_override.assert_not_called()
+
+    @ddt.data(*ENDPOINTS)
+    @ddt.unpack
+    @patch('lms.djangoapps.grades.api.override_subsection_grade')
+    def test_learner_without_role(self, method, url_name, mock_override):
+        self.audit_learner.set_password(self.password)
+        self.audit_learner.save()
+        self.client.login(username=self.audit_learner.username, password=self.password)
+        response = self._request(method, url_name)
+        self.assertEqual(response.status_code, 403)
+        mock_override.assert_not_called()
+
+    @ddt.data(*ENDPOINTS)
+    @ddt.unpack
+    @patch('lms.djangoapps.grades.api.override_subsection_grade')
+    def test_staff_of_another_course(self, method, url_name, mock_override):
+        other = self._make_user('other-staff', role='staff', course_id='course-v1:otherX+o101+2019')
+        self.client.login(username=other.username, password=self.password)
+        response = self._request(method, url_name)
+        self.assertEqual(response.status_code, 403)
+        mock_override.assert_not_called()
+
+    @ddt.data(
+        ('instructor', {}),
+        ('staff', {}),
+        (None, {'is_staff': True}),
+    )
+    @ddt.unpack
+    @patch('lms.djangoapps.grades.api.CourseGradeFactory.read', return_value=Mock(percent=0.50))
+    def test_allowed(self, role, user_kwargs, mock_grade_factory):
+        user = self._make_user('allowed', role=role, **user_kwargs)
+        self.client.login(username=user.username, password=self.password)
+        for method, url_name in self.ENDPOINTS:
+            with patch('bulk_grades.api.LearnerAPIClient'):
+                response = self._request(method, url_name)
+            self.assertEqual(response.status_code, 200, (method, url_name))
+
+    @patch.object(GradeCSVProcessor, 'load')
+    def test_error_id_from_another_course(self, csv_load):
+        csv_load.return_value.course_id = 'course-v1:otherX+o101+2019'
+        self.client.login(username=self.staff.username, password=self.password)
+        response = self.client.get(f'{reverse("bulk_grades", args=[self.course_id])}?error_id=1')
+        self.assertEqual(response.status_code, 403)
+        csv_load.return_value.filtered_column_headers.assert_not_called()
+
+    @ddt.data('999999', 'not-a-number')
+    def test_error_id_not_found(self, error_id):
+        self.client.login(username=self.staff.username, password=self.password)
+        response = self.client.get(f'{reverse("bulk_grades", args=[self.course_id])}?error_id={error_id}')
+        self.assertEqual(response.status_code, 404)

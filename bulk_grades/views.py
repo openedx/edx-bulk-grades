@@ -5,12 +5,32 @@ CSV import/export API for grades.
 import datetime
 import logging
 
-from django.http import HttpResponseForbidden, JsonResponse, StreamingHttpResponse
+from django.core.exceptions import PermissionDenied
+from django.http import Http404, JsonResponse, StreamingHttpResponse
 from django.views.generic import View
+from opaque_keys import InvalidKeyError
+from opaque_keys.edx.keys import CourseKey
+from super_csv.models import CSVOperation
 
 from . import api
+from .permissions import has_gradebook_access
 
 log = logging.getLogger(__name__)
+
+
+def check_gradebook_access(request, course_id):
+    """
+    Raise PermissionDenied if the requesting user may not use the gradebook
+    of ``course_id``.
+    """
+    # Anonymous users get a 403 too: session authentication has no
+    # WWW-Authenticate scheme to send with a 401.
+    try:
+        course_key = CourseKey.from_string(course_id)
+    except InvalidKeyError as exc:
+        raise Http404 from exc
+    if not has_gradebook_access(request.user, course_key):
+        raise PermissionDenied
 
 
 class GradeOnlyExport(View):
@@ -35,12 +55,15 @@ class GradeOnlyExport(View):
     def initialize_processor(self, request, course_id):
         """
         Abstract method to initialize processor particular to the class.
+
+        Subclasses end the request by raising, eg. PermissionDenied or Http404.
         """
 
     def dispatch(self, request, course_id, *args, **kwargs):  # pylint: disable=arguments-differ
         """
         Dispatch django request.
         """
+        check_gradebook_access(request, course_id)
         self.initialize_processor(request, course_id)
         return super().dispatch(request, course_id, *args, **kwargs)
 
@@ -120,17 +143,22 @@ class GradeImportExport(GradeOnlyExport):
         """
         return self.processor.get_iterator(error_data=bool(request.GET.get('error_id', '')))
 
-    # pylint: disable=inconsistent-return-statements
     def initialize_processor(self, request, course_id):
         """
         Initialize GradeCSVProcessor.
         """
         operation_id = request.GET.get('error_id', '')
-        if operation_id:
-            self.processor = api.GradeCSVProcessor.load(operation_id)
-            self.processor.columns = self.processor.filtered_column_headers()
+        # Only an export reloads a stored operation.  An import always starts a fresh
+        # processor for the requester, so it is never saved as another user's upload.
+        if operation_id and request.method == 'GET':
+            try:
+                self.processor = api.GradeCSVProcessor.load(operation_id)
+            except (CSVOperation.DoesNotExist, ValueError) as exc:
+                # ValueError: a non-numeric id, or an operation saved by another processor class.
+                raise Http404 from exc
             if self.processor.course_id != course_id:
-                return HttpResponseForbidden()
+                raise PermissionDenied
+            self.processor.columns = self.processor.filtered_column_headers()
             self.extra_filename = 'graded-results'
         else:
             assignment_grade_max = request.GET.get('assignmentGradeMax')
@@ -159,6 +187,13 @@ class GradeOperationHistoryView(View):
     """
     Collection View for history of grade override file uploads.
     """
+
+    def dispatch(self, request, course_id, *args, **kwargs):  # pylint: disable=arguments-differ
+        """
+        Dispatch django request.
+        """
+        check_gradebook_access(request, course_id)
+        return super().dispatch(request, course_id, *args, **kwargs)
 
     def get(self, request, course_id):
         """
