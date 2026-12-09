@@ -40,6 +40,7 @@ DATABASES = {
 INSTALLED_APPS = (
     'django.contrib.auth',
     'django.contrib.contenttypes',
+    'django.contrib.sessions',
     'bulk_grades',
     'super_csv',
     'courseware.apps.CoursewareConfig',
