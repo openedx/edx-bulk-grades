@@ -14,6 +14,13 @@ Change Log
 Unreleased
 
 
+[2.0.1] - 2026-12-14
+~~~~~~~~~~~~~~~~~~~~
+Security
+
+* The bulk grades views now require gradebook access to the course.  See
+  GHSA-3rmr-f5xx-mxjx.
+
 [1.1.0] - 2024-03-22
 ~~~~~~~~~~~~~~~~~~~~
 * Support added for ``Python 3.11``
